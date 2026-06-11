@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+import argparse
+import csv
+import math
+import os
+import signal
+import sys
+import time
+from datetime import datetime
+import re
+
+try:
+    import serial
+except ModuleNotFoundError:
+    print("Missing dependency: pyserial. Install with: python -m pip install -r requirements.txt", file=sys.stderr)
+    raise
+
+
+CSV_HEADER = [
+    "timestamp_pc",
+    "sensor_id",
+    "mcu_millis",
+    "distance_cm",
+    "gdm_reference_temp",
+    "d6t_raw",
+    "d6t_calib_mcu",
+    "d6t_delta",
+    "d6t_min_raw",
+    "d6t_avg_raw",
+    "d6t_error_raw",
+    "d6t_error_calib",
+]
+
+REPORT_CSV_HEADER = [
+    "Time",
+    "Sensor",
+    "GDM",
+    "D6T_raw",
+    "D6T_calib",
+    "Delta",
+    "Dif_raw",
+    "Dif_calib",
+    "Result",
+]
+
+SUMMARY_CSV_HEADER = [
+    "distance_cm_from_filename",
+    "sample_count",
+    "valid_gdm_count",
+    "pass_count",
+    "fail_count",
+    "pass_rate",
+    "mae_raw",
+    "mae_calib",
+    "rmse_raw",
+    "rmse_calib",
+    "mean_dif_raw",
+    "mean_dif_calib",
+    "max_abs_dif_raw",
+    "max_abs_dif_calib",
+]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Log MCU D6T calibration output with optional GDM-8342 reference.")
+    parser.add_argument("--d6t-port", default="COM7", help="ATmega2560 serial port")
+    parser.add_argument("--d6t-baud", type=int, default=115200, help="ATmega2560 serial baudrate")
+    parser.add_argument("--gdm-port", default="COM8", help="GDM-8342 serial port")
+    parser.add_argument("--gdm-baud", type=int, default=115200, help="GDM-8342 serial baudrate")
+    parser.add_argument("--csv", default="log_d6t_20cm_gdm.csv", help="CSV output path")
+    parser.add_argument("--append", action="store_true", help="Append to CSV instead of overwriting")
+    parser.add_argument("--d6t-timeout", type=float, default=2.0, help="ATmega2560 serial read timeout in seconds")
+    parser.add_argument("--gdm-timeout", type=float, default=1.0, help="GDM serial timeout in seconds")
+    parser.add_argument("--debug", action="store_true", help="Print raw D6T serial lines for debugging")
+    parser.add_argument("--report-csv", action="store_true", help="Write compact report CSV columns")
+    parser.add_argument("--summary-csv", help="Write summary CSV when the logger stops")
+    return parser.parse_args()
+
+
+def warn(message):
+    print(f"[WARN] {message}", file=sys.stderr)
+
+
+def parse_d6t_line(line):
+    text = line.strip()
+    if not text:
+        return None
+
+    if not (text.startswith("D6T1,") or text.startswith("D6T2,")):
+        warn(f"skip non-D6T line: {text}")
+        return None
+
+    parts = text.split(",")
+    if len(parts) != 8:
+        warn(f"skip bad D6T field count: {text}")
+        return None
+
+    try:
+        return {
+            "sensor_id": parts[0],
+            "mcu_millis": int(parts[1]),
+            "distance_cm": float(parts[2]),
+            "d6t_raw": float(parts[3]),
+            "d6t_calib_mcu": float(parts[4]),
+            "d6t_delta": float(parts[5]),
+            "d6t_min_raw": float(parts[6]),
+            "d6t_avg_raw": float(parts[7]),
+        }
+    except ValueError:
+        warn(f"skip bad D6T numeric values: {text}")
+        return None
+
+
+def open_serial(port, baud, timeout):
+    return serial.Serial(port=port, baudrate=baud, timeout=timeout, write_timeout=timeout)
+
+
+def open_d6t_serial(port, baud, timeout):
+    ser = open_serial(port, baud, timeout)
+    time.sleep(2.0)
+    ser.reset_input_buffer()
+    for _ in range(5):
+        ser.readline()
+    return ser
+
+
+def read_gdm_temp(gdm_ser):
+    if gdm_ser is None:
+        return None
+
+    try:
+        gdm_ser.reset_input_buffer()
+        gdm_ser.write(b"READ?\r\n")
+        response = gdm_ser.readline().decode("ascii", errors="ignore").strip()
+    except (OSError, serial.SerialException) as exc:
+        warn(f"GDM read failed: {exc}")
+        return None
+
+    if not response:
+        warn("GDM no response")
+        return None
+
+    first_value = response.split(",", 1)[0].strip()
+    try:
+        return float(first_value)
+    except ValueError:
+        warn(f"GDM bad response: {response}")
+        return None
+
+
+class RunningStats:
+    def __init__(self):
+        self.sample_count = 0
+        self.valid_gdm_count = 0
+        self.pass_count = 0
+        self.fail_count = 0
+        self.abs_raw_sum = 0.0
+        self.abs_calib_sum = 0.0
+        self.sq_raw_sum = 0.0
+        self.sq_calib_sum = 0.0
+        self.raw_error_sum = 0.0
+        self.calib_error_sum = 0.0
+        self.max_abs_raw = None
+        self.max_abs_calib = None
+
+    def add_sample(self):
+        self.sample_count += 1
+
+    def add_gdm(self, raw_error, calib_error, result):
+        self.valid_gdm_count += 1
+        if result == "PASS":
+            self.pass_count += 1
+        elif result == "FAIL":
+            self.fail_count += 1
+
+        abs_raw = abs(raw_error)
+        abs_calib = abs(calib_error)
+        self.abs_raw_sum += abs(raw_error)
+        self.abs_calib_sum += abs(calib_error)
+        self.sq_raw_sum += raw_error * raw_error
+        self.sq_calib_sum += calib_error * calib_error
+        self.raw_error_sum += raw_error
+        self.calib_error_sum += calib_error
+        self.max_abs_raw = abs_raw if self.max_abs_raw is None else max(self.max_abs_raw, abs_raw)
+        self.max_abs_calib = abs_calib if self.max_abs_calib is None else max(self.max_abs_calib, abs_calib)
+
+    def pass_rate(self):
+        total = self.pass_count + self.fail_count
+        if total == 0:
+            return None
+        return self.pass_count / total
+
+    def print_if_due(self):
+        if self.valid_gdm_count == 0 or self.valid_gdm_count % 50 != 0:
+            return
+
+        summary = self.summary_values()
+        print("[STATS]")
+        print(
+            f"count={self.valid_gdm_count} "
+            f"PASS={self.pass_count} "
+            f"FAIL={self.fail_count} "
+            f"pass_rate={format_optional(summary['pass_rate'])} "
+            f"MAE_raw={format_optional(summary['mae_raw'])} "
+            f"MAE_calib={format_optional(summary['mae_calib'])} "
+            f"RMSE_raw={format_optional(summary['rmse_raw'])} "
+            f"RMSE_calib={format_optional(summary['rmse_calib'])}"
+        )
+
+    def summary_values(self):
+        if self.valid_gdm_count == 0:
+            return {
+                "pass_rate": self.pass_rate(),
+                "mae_raw": None,
+                "mae_calib": None,
+                "rmse_raw": None,
+                "rmse_calib": None,
+                "mean_dif_raw": None,
+                "mean_dif_calib": None,
+                "max_abs_dif_raw": None,
+                "max_abs_dif_calib": None,
+            }
+
+        return {
+            "pass_rate": self.pass_rate(),
+            "mae_raw": self.abs_raw_sum / self.valid_gdm_count,
+            "mae_calib": self.abs_calib_sum / self.valid_gdm_count,
+            "rmse_raw": math.sqrt(self.sq_raw_sum / self.valid_gdm_count),
+            "rmse_calib": math.sqrt(self.sq_calib_sum / self.valid_gdm_count),
+            "mean_dif_raw": self.raw_error_sum / self.valid_gdm_count,
+            "mean_dif_calib": self.calib_error_sum / self.valid_gdm_count,
+            "max_abs_dif_raw": self.max_abs_raw,
+            "max_abs_dif_calib": self.max_abs_calib,
+        }
+
+
+def format_optional(value):
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return f"{value:.6f}"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def write_csv_row(writer, row):
+    try:
+        writer.writerow({key: format_optional(value) for key, value in row.items()})
+    except Exception as exc:
+        warn(f"CSV write failed, writing string fallback row: {exc}")
+        fallback = {key: "" if value is None else str(value) for key, value in row.items()}
+        try:
+            writer.writerow(fallback)
+        except Exception as fallback_exc:
+            warn(f"CSV fallback write failed, row skipped: {fallback_exc}")
+
+
+def result_from_errors(raw_error, calib_error, gdm_temp):
+    if raw_error is None or calib_error is None:
+        return "NO_GDM"
+
+    abs_calib_error = abs(calib_error)
+    if abs_calib_error < abs(raw_error) or abs_calib_error < 0.10 * abs(gdm_temp):
+        return "PASS"
+    return "FAIL"
+
+
+def make_report_row(timestamp_pc, sample, gdm_temp, raw_error, calib_error, result):
+    return {
+        "Time": timestamp_pc,
+        "Sensor": sample["sensor_id"],
+        "GDM": gdm_temp,
+        "D6T_raw": sample["d6t_raw"],
+        "D6T_calib": sample["d6t_calib_mcu"],
+        "Delta": sample["d6t_delta"],
+        "Dif_raw": raw_error,
+        "Dif_calib": calib_error,
+        "Result": result,
+    }
+
+
+def make_full_row(timestamp_pc, sample, gdm_temp, raw_error, calib_error):
+    return {
+        "timestamp_pc": timestamp_pc,
+        "sensor_id": sample["sensor_id"],
+        "mcu_millis": sample["mcu_millis"],
+        "distance_cm": sample["distance_cm"],
+        "gdm_reference_temp": gdm_temp,
+        "d6t_raw": sample["d6t_raw"],
+        "d6t_calib_mcu": sample["d6t_calib_mcu"],
+        "d6t_delta": sample["d6t_delta"],
+        "d6t_min_raw": sample["d6t_min_raw"],
+        "d6t_avg_raw": sample["d6t_avg_raw"],
+        "d6t_error_raw": raw_error,
+        "d6t_error_calib": calib_error,
+    }
+
+
+def distance_from_filename(path):
+    match = re.search(r"(\d+(?:\.\d+)?)\s*cm", os.path.basename(path), re.IGNORECASE)
+    if not match:
+        return ""
+    return match.group(1)
+
+
+def write_summary_csv(path, stats, source_csv_path):
+    summary = stats.summary_values()
+    row = {
+        "distance_cm_from_filename": distance_from_filename(source_csv_path),
+        "sample_count": stats.sample_count,
+        "valid_gdm_count": stats.valid_gdm_count,
+        "pass_count": stats.pass_count,
+        "fail_count": stats.fail_count,
+        "pass_rate": summary["pass_rate"],
+        "mae_raw": summary["mae_raw"],
+        "mae_calib": summary["mae_calib"],
+        "rmse_raw": summary["rmse_raw"],
+        "rmse_calib": summary["rmse_calib"],
+        "mean_dif_raw": summary["mean_dif_raw"],
+        "mean_dif_calib": summary["mean_dif_calib"],
+        "max_abs_dif_raw": summary["max_abs_dif_raw"],
+        "max_abs_dif_calib": summary["max_abs_dif_calib"],
+    }
+
+    try:
+        with open(path, "w", newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=SUMMARY_CSV_HEADER)
+            writer.writeheader()
+            write_csv_row(writer, row)
+        print(f"[INFO] wrote summary CSV: {path}")
+    except Exception as exc:
+        warn(f"summary CSV write failed: {exc}")
+
+
+def main():
+    args = parse_args()
+    stop_requested = False
+
+    def handle_stop(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+
+    d6t_ser = None
+    gdm_ser = None
+    stats = RunningStats()
+
+    mode = "a" if args.append else "w"
+    csv_exists = os.path.exists(args.csv) and os.path.getsize(args.csv) > 0
+    write_header = not (args.append and csv_exists)
+
+    try:
+        d6t_ser = open_d6t_serial(args.d6t_port, args.d6t_baud, args.d6t_timeout)
+        print(f"[INFO] opened D6T MCU serial {args.d6t_port} @ {args.d6t_baud}")
+        print("[INFO] D6T input buffer reset; skipped first 5 lines")
+
+        try:
+            gdm_ser = open_serial(args.gdm_port, args.gdm_baud, args.gdm_timeout)
+            print(f"[INFO] opened GDM serial {args.gdm_port} @ {args.gdm_baud}")
+        except (OSError, serial.SerialException) as exc:
+            warn(f"cannot open GDM serial, logging without reference: {exc}")
+
+        with open(args.csv, mode, newline="", encoding="utf-8") as csv_file:
+            output_header = REPORT_CSV_HEADER if args.report_csv else CSV_HEADER
+            writer = csv.DictWriter(csv_file, fieldnames=output_header)
+            if write_header:
+                writer.writeheader()
+                csv_file.flush()
+
+            while not stop_requested:
+                try:
+                    raw_line = d6t_ser.readline()
+                except (OSError, serial.SerialException) as exc:
+                    warn(f"D6T serial read failed: {exc}")
+                    time.sleep(0.5)
+                    continue
+
+                if not raw_line:
+                    continue
+
+                line = raw_line.decode("ascii", errors="ignore")
+                if args.debug:
+                    print("[D6T RAW LINE]")
+                    print(repr(line))
+                sample = parse_d6t_line(line)
+                if sample is None:
+                    continue
+
+                stats.add_sample()
+                gdm_temp = read_gdm_temp(gdm_ser)
+                raw_error = None
+                calib_error = None
+                result = "NO_GDM"
+                if gdm_temp is not None:
+                    raw_error = sample["d6t_raw"] - gdm_temp
+                    calib_error = sample["d6t_calib_mcu"] - gdm_temp
+                    result = result_from_errors(raw_error, calib_error, gdm_temp)
+                    stats.add_gdm(raw_error, calib_error, result)
+                    print(
+                        f"[GDM] {sample['sensor_id']} {gdm_temp:.2f} | "
+                        f"raw={sample['d6t_raw']:.2f} dif_raw={raw_error:.2f} | "
+                        f"calib={sample['d6t_calib_mcu']:.2f} "
+                        f"delta={sample['d6t_delta']:.2f} dif_calib={calib_error:.2f} | "
+                        f"{result}"
+                    )
+                    stats.print_if_due()
+
+                timestamp_pc = datetime.now().isoformat(timespec="milliseconds")
+                if args.report_csv:
+                    row = make_report_row(timestamp_pc, sample, gdm_temp, raw_error, calib_error, result)
+                else:
+                    row = make_full_row(timestamp_pc, sample, gdm_temp, raw_error, calib_error)
+                write_csv_row(writer, row)
+                csv_file.flush()
+
+    finally:
+        if args.summary_csv:
+            write_summary_csv(args.summary_csv, stats, args.csv)
+        if d6t_ser is not None and d6t_ser.is_open:
+            d6t_ser.close()
+            print("[INFO] closed D6T MCU serial")
+        if gdm_ser is not None and gdm_ser.is_open:
+            gdm_ser.close()
+            print("[INFO] closed GDM serial")
+
+
+if __name__ == "__main__":
+    main()

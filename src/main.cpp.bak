@@ -1,0 +1,358 @@
+#include <Arduino.h>
+#include <SoftWire.h>
+
+static const uint8_t D6T_ADDRESS = 0x0A;
+static const uint8_t D6T_CMD = 0x4C;
+static const uint8_t D6T_FRAME_LEN = 35;
+static const uint8_t D6T_PIXEL_COUNT = 16;
+static const uint32_t I2C_CLOCK_HZ = 100000;
+static const unsigned long SAMPLE_INTERVAL_MS = 500;
+static const unsigned long D6T_COMMAND_DELAY_MS = 100;
+
+static const uint8_t D6T1_SDA_PIN = 4; // Mega digital pin D2
+static const uint8_t D6T1_SCL_PIN = 5; // Mega digital pin D3
+static const uint8_t D6T2_SDA_PIN = 6; // Mega digital pin D4
+static const uint8_t D6T2_SCL_PIN = 7; // Mega digital pin D5
+
+static const uint32_t SERIAL_BAUD = 115200;
+
+static SoftWire d6t1Wire(D6T1_SDA_PIN, D6T1_SCL_PIN);
+static SoftWire d6t2Wire(D6T2_SDA_PIN, D6T2_SCL_PIN);
+static uint8_t d6t1WireBuffer[D6T_FRAME_LEN];
+static uint8_t d6t2WireBuffer[D6T_FRAME_LEN];
+
+// Manual distance setting for Omron D6T calibration.
+static const float DISTANCE_CM_DEFAULT = 20.0f;
+static float distanceCm = DISTANCE_CM_DEFAULT;
+
+static char serialCommand[24];
+static uint8_t serialCommandLen = 0;
+static unsigned long lastSampleMs = 0;
+static float d6t1PreviousRaw = 0.0f;
+static float d6t2PreviousRaw = 0.0f;
+static bool d6t1HasPreviousRaw = false;
+static bool d6t2HasPreviousRaw = false;
+
+static bool distanceIs(float actual, float expected)
+{
+    return fabs(actual - expected) < 0.05f;
+}
+
+static bool isSupportedDistance(float distanceCmValue)
+{
+    return distanceIs(distanceCmValue, 15.0f)
+           || distanceIs(distanceCmValue, 20.0f)
+           || distanceIs(distanceCmValue, 25.0f)
+           || distanceIs(distanceCmValue, 30.0f);
+}
+
+float calibrateD6T(float raw, float distanceCmValue, float delta)
+{
+    if (distanceIs(distanceCmValue, 15.0f))
+    {
+        return raw;
+    }
+
+    if (distanceIs(distanceCmValue, 20.0f))
+    {
+        return 8.513755271111835f
+               + 0.9793185313333361f * raw;
+    }
+
+    const float raw2 = raw * raw;
+    if (distanceIs(distanceCmValue, 25.0f))
+    {
+        return -6.075684994417177f
+               + 1.3528974430685206f * raw
+               - 0.001183212380533094f * raw2
+               - 0.12406085863851335f * delta;
+    }
+
+    if (distanceIs(distanceCmValue, 30.0f))
+    {
+        return -14.079410268464011f
+               + 1.5972079489764348f * raw
+               - 0.0018557260408267329f * raw2
+               - 3.6247867410312784f * delta;
+    }
+
+    return raw;
+}
+
+static void printHeader()
+{
+    Serial.println(F("[OMRON_CALIB] D6T calibration test"));
+    Serial.print(F("[OMRON_CALIB] distance_cm="));
+    Serial.println(distanceCm, 1);
+    Serial.println(F("[OMRON_CALIB] serial_format=D6T1|D6T2,millis,distance_cm,d6t_raw,d6t_calib,d6t_delta,d6t_min,d6t_avg"));
+    Serial.println(F("[OMRON_CALIB] calib_distances_cm=15(raw),20,25,30"));
+}
+
+static bool readD6T(SoftWire &wire, const __FlashStringHelper *sensorName,
+                    float pixelsC[D6T_PIXEL_COUNT])
+{
+    wire.beginTransmission(D6T_ADDRESS);
+    wire.write(D6T_CMD);
+    const uint8_t txResult = wire.endTransmission();
+    if (txResult != 0)
+    {
+        Serial.print(F("[OMRON_CALIB] WARN "));
+        Serial.print(sensorName);
+        Serial.print(F("_endTransmission="));
+        Serial.println(txResult);
+        return false;
+    }
+
+    delay(D6T_COMMAND_DELAY_MS);
+
+    const uint8_t received = wire.requestFrom(D6T_ADDRESS, D6T_FRAME_LEN);
+    if (received != D6T_FRAME_LEN)
+    {
+        Serial.print(F("[OMRON_CALIB] WARN "));
+        Serial.print(sensorName);
+        Serial.print(F("_short_read="));
+        Serial.println(received);
+        Serial.print(F("[OMRON_CALIB] ERROR expected_frame_len="));
+        Serial.print(D6T_FRAME_LEN);
+        Serial.println(F(" bytes; if this is not a D6T 4x4/16ch module, update D6T_FRAME_LEN and D6T_PIXEL_COUNT"));
+        while (wire.available() > 0)
+        {
+            wire.read();
+        }
+        return false;
+    }
+
+    uint8_t buf[D6T_FRAME_LEN];
+    for (uint8_t i = 0; i < D6T_FRAME_LEN; i++)
+    {
+        if (!wire.available())
+        {
+            Serial.print(F("[OMRON_CALIB] WARN "));
+            Serial.print(sensorName);
+            Serial.println(F("_unexpected_eof"));
+            return false;
+        }
+        buf[i] = wire.read();
+    }
+
+    for (uint8_t i = 0; i < D6T_PIXEL_COUNT; i++)
+    {
+        const int16_t rawX10 = (int16_t)((uint16_t)buf[2 + i * 2] | ((uint16_t)buf[3 + i * 2] << 8));
+        pixelsC[i] = rawX10 / 10.0f;
+    }
+
+    Serial.print(F("[OMRON_CALIB] "));
+    Serial.print(sensorName);
+    Serial.println(F(" read OK"));
+    return true;
+}
+
+static bool scanI2CForD6T(SoftWire &wire, const __FlashStringHelper *sensorName)
+{
+    bool foundD6T = false;
+
+    Serial.print(F("[OMRON_CALIB] "));
+    Serial.print(sensorName);
+    Serial.println(F(" I2C scan start"));
+    for (uint8_t address = 1; address < 127; address++)
+    {
+        wire.beginTransmission(address);
+        const uint8_t error = wire.endTransmission();
+        if (error == 0)
+        {
+            Serial.print(F("[OMRON_CALIB] "));
+            Serial.print(sensorName);
+            Serial.print(F(" I2C found 0x"));
+            if (address < 0x10)
+            {
+                Serial.print('0');
+            }
+            Serial.println(address, HEX);
+
+            if (address == D6T_ADDRESS)
+            {
+                foundD6T = true;
+            }
+        }
+    }
+
+    if (!foundD6T)
+    {
+        Serial.print(F("[OMRON_CALIB] ERROR "));
+        Serial.print(sensorName);
+        Serial.println(F(" not found at 0x0A"));
+    }
+    Serial.print(F("[OMRON_CALIB] "));
+    Serial.print(sensorName);
+    Serial.println(F(" I2C scan done"));
+
+    return foundD6T;
+}
+
+static void printD6TSample(SoftWire &wire, const __FlashStringHelper *sensorName,
+                           float &previousRaw, bool &hasPreviousRaw)
+{
+    float pixelsC[D6T_PIXEL_COUNT];
+    if (!readD6T(wire, sensorName, pixelsC))
+    {
+        return;
+    }
+
+    float minRaw = pixelsC[0];
+    float maxRaw = pixelsC[0];
+    float sumRaw = pixelsC[0];
+
+    for (uint8_t i = 1; i < D6T_PIXEL_COUNT; i++)
+    {
+        const float value = pixelsC[i];
+        if (value < minRaw)
+        {
+            minRaw = value;
+        }
+        if (value > maxRaw)
+        {
+            maxRaw = value;
+        }
+        sumRaw += value;
+    }
+
+    const float avgRaw = sumRaw / D6T_PIXEL_COUNT;
+    const float delta = hasPreviousRaw ? maxRaw - previousRaw : 0.0f;
+    const float calib = calibrateD6T(maxRaw, distanceCm, delta);
+    previousRaw = maxRaw;
+    hasPreviousRaw = true;
+
+    Serial.print(sensorName);
+    Serial.print(',');
+    Serial.print(millis());
+    Serial.print(',');
+    Serial.print(distanceCm, 1);
+    Serial.print(',');
+    Serial.print(maxRaw, 2);
+    Serial.print(',');
+    Serial.print(calib, 2);
+    Serial.print(',');
+    Serial.print(delta, 2);
+    Serial.print(',');
+    Serial.print(minRaw, 2);
+    Serial.print(',');
+    Serial.println(avgRaw, 2);
+}
+
+static void applySerialCommand(char *command)
+{
+    while (*command == ' ' || *command == '\t')
+    {
+        command++;
+    }
+
+    if (strncasecmp(command, "DIST", 4) == 0)
+    {
+        char *valueText = command + 4;
+        while (*valueText == ' ' || *valueText == '\t' || *valueText == '=')
+        {
+            valueText++;
+        }
+
+        const float value = atof(valueText);
+        if (value > 0.0f && value < 1000.0f)
+        {
+            distanceCm = value;
+            d6t1HasPreviousRaw = false;
+            d6t2HasPreviousRaw = false;
+            Serial.print(F("[OMRON_CALIB] distance_cm="));
+            Serial.println(distanceCm, 1);
+            if (!isSupportedDistance(distanceCm))
+            {
+                Serial.println(F("[OMRON_CALIB] WARN no calibration model for this distance; using raw"));
+            }
+        }
+        else
+        {
+            Serial.println(F("[OMRON_CALIB] WARN invalid DIST value"));
+        }
+        return;
+    }
+
+    if (command[0] != '\0')
+    {
+        Serial.println(F("[OMRON_CALIB] WARN unknown command"));
+    }
+}
+
+static void handleSerialInput()
+{
+    while (Serial.available() > 0)
+    {
+        const char c = (char)Serial.read();
+        if (c == '\n' || c == '\r')
+        {
+            if (serialCommandLen > 0)
+            {
+                serialCommand[serialCommandLen] = '\0';
+                applySerialCommand(serialCommand);
+                serialCommandLen = 0;
+            }
+            continue;
+        }
+
+        if (serialCommandLen < sizeof(serialCommand) - 1)
+        {
+            serialCommand[serialCommandLen++] = c;
+        }
+    }
+}
+
+void setup()
+{
+    Serial.begin(SERIAL_BAUD);
+    d6t1Wire.setTxBuffer(d6t1WireBuffer, sizeof(d6t1WireBuffer));
+    d6t1Wire.setRxBuffer(d6t1WireBuffer, sizeof(d6t1WireBuffer));
+    d6t1Wire.begin();
+    d6t1Wire.setClock(I2C_CLOCK_HZ);
+    d6t2Wire.setTxBuffer(d6t2WireBuffer, sizeof(d6t2WireBuffer));
+    d6t2Wire.setRxBuffer(d6t2WireBuffer, sizeof(d6t2WireBuffer));
+    d6t2Wire.begin();
+    d6t2Wire.setClock(I2C_CLOCK_HZ);
+    delay(300);
+    printHeader();
+    Serial.print(F("[OMRON_CALIB] i2c_address=0x"));
+    if (D6T_ADDRESS < 0x10)
+    {
+        Serial.print('0');
+    }
+    Serial.println(D6T_ADDRESS, HEX);
+    Serial.print(F("[OMRON_CALIB] i2c_clock_hz="));
+    Serial.println(I2C_CLOCK_HZ);
+    Serial.print(F("[OMRON_CALIB] i2c_command=0x"));
+    if (D6T_CMD < 0x10)
+    {
+        Serial.print('0');
+    }
+    Serial.println(D6T_CMD, HEX);
+    Serial.print(F("[OMRON_CALIB] i2c_read_bytes="));
+    Serial.println(D6T_FRAME_LEN);
+    Serial.print(F("[OMRON_CALIB] D6T1 pins SDA="));
+    Serial.print(D6T1_SDA_PIN);
+    Serial.print(F(" SCL="));
+    Serial.println(D6T1_SCL_PIN);
+    Serial.print(F("[OMRON_CALIB] D6T2 pins SDA="));
+    Serial.print(D6T2_SDA_PIN);
+    Serial.print(F(" SCL="));
+    Serial.println(D6T2_SCL_PIN);
+    scanI2CForD6T(d6t1Wire, F("D6T1"));
+    scanI2CForD6T(d6t2Wire, F("D6T2"));
+}
+
+void loop()
+{
+    handleSerialInput();
+
+    const unsigned long now = millis();
+    if (now - lastSampleMs >= SAMPLE_INTERVAL_MS)
+    {
+        lastSampleMs = now;
+        printD6TSample(d6t1Wire, F("D6T1"), d6t1PreviousRaw, d6t1HasPreviousRaw);
+        printD6TSample(d6t2Wire, F("D6T2"), d6t2PreviousRaw, d6t2HasPreviousRaw);
+    }
+}

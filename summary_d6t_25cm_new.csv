@@ -1,0 +1,2 @@
+distance_cm_from_filename,sample_count,valid_gdm_count,pass_count,fail_count,pass_rate,mae_raw,mae_calib,rmse_raw,rmse_calib,mean_dif_raw,mean_dif_calib,max_abs_dif_raw,max_abs_dif_calib
+25,6134,6134,6134,0,1.000000,16.022775,10.083014,16.773646,11.089021,-16.022677,-9.867022,25.200000,19.750000
